@@ -1,6 +1,6 @@
 # Calibrated LED parity-flip reconstruction
 
-Use this decoder when a readout calibration provides paired even and odd complex I/Q means on an equally weighted offset-charge grid. Both rows must refer to the same charges in the same order. Supply the single-sample noise standard deviation per quadrature in the same I/Q units.
+Use this decoder when a readout calibration provides paired even and odd complex I/Q means on an equally weighted offset-charge grid. Both rows must refer to the same charges in the same order. Supply the single-sample noise standard deviation per quadrature in the same I/Q units. A scalar `noise_sigma` applies to every blob. For a calibration with different blob widths, pass `noise_sigma=np.stack([sigma_even, sigma_odd])`, with one positive width per charge bin in each row, in the same order as `branch_iq`. Each blob is circular in I/Q. Both smoothing and optional alignment use these widths.
 
 ```python
 import numpy as np

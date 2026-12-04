@@ -45,6 +45,10 @@ def _expected_counts(times, rises, on, quiet, mean, mu, sigma, tau, subdivisions
 def _align(iq, branches, sigma):
     """Fit one rigid rotation and translation from the measured point cloud."""
     cloud = branches.ravel()
+    widths = sigma.ravel()
+    # In two quadratures the density normalization is proportional to 1/sigma².
+    # Drop a common constant to preserve unit invariance.
+    log_precision = 2 * (np.log(widths.min()) - np.log(widths))
     y = iq[::8]
     y_centered = y - y.mean()
     axis = .5 * np.angle(np.mean(y_centered**2) * np.conj(np.mean((cloud-cloud.mean())**2)))
@@ -53,7 +57,7 @@ def _align(iq, branches, sigma):
         rotation = np.exp(1j * initial)
         shift = y.mean() - rotation * cloud.mean()
         for iteration in range(7):
-            logits = -.5 * (abs(y[:, None] - shift - rotation * cloud) / sigma)**2
+            logits = -.5 * (abs(y[:, None] - shift - rotation * cloud) / widths)**2 + log_precision
             peak = logits.max(axis=1)
             weights = np.exp(logits - peak[:, None])
             sums = weights.sum(axis=1)
@@ -63,9 +67,16 @@ def _align(iq, branches, sigma):
                     best_score = score
                     aligned = (iq - shift) / rotation
                 break
-            centers = (weights @ cloud) / sums
-            rotation = np.exp(1j * np.angle(np.vdot(centers-centers.mean(), y_centered)))
-            shift = y.mean() - rotation * centers.mean()
+            # The rigid fit weights each sample/state pair by its posterior
+            # responsibility times the precision of that state.
+            log_fit_weight = logits - peak[:, None] - np.log(sums)[:, None] + log_precision
+            fit_weight = np.exp(log_fit_weight - log_fit_weight.max())
+            total = fit_weight.sum()
+            y_center = fit_weight.sum(axis=1) @ y / total
+            cloud_center = fit_weight.sum(axis=0) @ cloud / total
+            cross = np.vdot(fit_weight @ (cloud - cloud_center), y - y_center)
+            rotation = np.exp(1j * np.angle(cross))
+            shift = y_center - rotation * cloud_center
     return aligned
 
 
@@ -83,8 +94,10 @@ def _smooth(iq, branches, sigma, lambdas, redraw, return_charge):
         total = np.logaddexp.reduce(state, axis=1, keepdims=True)
         return np.logaddexp(state + log_hold[k], total + log_reset[k])
 
+    log_precision = 2 * (np.log(sigma.min()) - np.log(sigma))
+
     def emission(k):
-        return -.5 * (abs(iq[k] - branches) / sigma)**2
+        return -.5 * (abs(iq[k] - branches) / sigma)**2 + log_precision
 
     forward = np.empty((len(iq), *branches.shape))
     initial = emission(0)  # uniform prior over parity and charge
@@ -144,7 +157,8 @@ def reconstruct_parity_flips_led_physics(
     first_pulse_time_s (no earlier pulses); ON plus OFF is the period.
     branch_iq has shape (2, n_charge): even and odd complex means at the same
     equally weighted charge bins. noise_sigma is the single-sample standard
-    deviation per quadrature. Set align_iq to estimate one rigid I/Q transform
+    deviation per quadrature, either a scalar or an array matching branch_iq.
+    Set align_iq to estimate one rigid I/Q transform
     when calibration and waveform use different orientations or offsets.
 
     LED counts are Poisson. Excitation is uniform during ON with nonnegative-
@@ -162,10 +176,16 @@ def reconstruct_parity_flips_led_physics(
         raise ValueError("expected at least two finite I/Q samples")
     if branches.ndim != 2 or branches.shape[0] != 2 or not branches.shape[1] or not np.isfinite(branches).all():
         raise ValueError("branch_iq must contain finite paired means of shape (2, n_charge)")
-    positive = (sample_rate, on_time_s, off_time_s, noise_sigma, burst_sigma_s, burst_tau_s)
+    widths = np.asarray(noise_sigma)
+    if np.iscomplexobj(widths) or widths.shape not in ((), branches.shape):
+        raise ValueError("noise_sigma must be real and either scalar or the same shape as branch_iq")
+    widths = widths.astype(float, copy=False)
+    if not np.isfinite(widths).all() or np.any(widths <= 0):
+        raise ValueError("noise_sigma must contain only positive, finite standard deviations")
+    positive = (sample_rate, on_time_s, off_time_s, burst_sigma_s, burst_tau_s)
     nonnegative = (first_pulse_time_s, mean_led_flips, quiescent_rate_hz, burst_mu_s, charge_jump_rate_hz)
     if not all(np.isfinite(x) and x > 0 for x in positive):
-        raise ValueError("sample rate, ON/OFF durations, noise and delay scales must be positive and finite")
+        raise ValueError("sample rate, ON/OFF durations and delay scales must be positive and finite")
     if not all(np.isfinite(x) and x >= 0 for x in nonnegative):
         raise ValueError("onset, rates, burst location and LED mean must be nonnegative and finite")
     tolerance = max(50e-6, 2/sample_rate) if tolerance_s is None else tolerance_s
@@ -189,9 +209,9 @@ def reconstruct_parity_flips_led_physics(
     redraw = np.full(len(iq), -np.expm1(-charge_jump_rate_hz/sample_rate))
     redraw[times.searchsorted(rises)] = 1.
     if align_iq:
-        iq = _align(iq, branches, noise_sigma)
+        iq = _align(iq, branches, widths)
     lambdas = counts.sum(axis=1)
-    odd, charge = _smooth(iq, branches, noise_sigma, lambdas, redraw, return_charge)
+    odd, charge = _smooth(iq, branches, widths, lambdas, redraw, return_charge)
     # Conditional Poisson means for even/odd counts in a gap. Inside a gap
     # the conditional event-time density stays proportional to the prior rate.
     tanh = np.tanh(lambdas)
