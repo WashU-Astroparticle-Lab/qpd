@@ -1,5 +1,6 @@
 """Calibrated charge/parity smoothing and timestamp selection for LED records."""
 from dataclasses import dataclass
+from numbers import Real
 from operator import index
 from typing import Optional
 
@@ -80,7 +81,64 @@ def _align(iq, branches, sigma):
     return aligned
 
 
-def _smooth(iq, branches, sigma, lambdas, redraw, return_charge):
+def _pulse_schedule(times, first, on, off, active):
+    if not active and first is None and on is None and off is None:
+        return np.empty(0)
+    if (first is None or on is None or off is None or
+            not np.isfinite([first, on, off]).all() or first < 0 or on <= 0 or off <= 0):
+        raise ValueError("supply a nonnegative first_pulse_time_s and positive ON/OFF times")
+    if not active or first > times[-1]:
+        return np.empty(0)
+    period = on + off
+    rises = first + np.arange(int(np.ceil((times[-1] - first)/period)) + 1) * period
+    return rises[rises <= times[-1]]
+
+
+def _redraw_probabilities(times, rises, background_rate, edge_probability):
+    # Independent Poisson background and Bernoulli trials at physical rises.
+    log_no_background = -background_rate * (times[1] - times[0])
+    redraw = np.full(len(times), -np.expm1(log_no_background))
+    if edge_probability and rises.size:
+        edges_per_gap = np.bincount(times.searchsorted(rises), minlength=len(times))
+        at_edge = edges_per_gap > 0
+        if edge_probability == 1:
+            redraw[at_edge] = 1.
+        else:
+            log_no_edge_reset = edges_per_gap[at_edge] * np.log1p(-edge_probability)
+            redraw[at_edge] = -np.expm1(log_no_background + log_no_edge_reset)
+    return redraw
+
+
+def _viterbi_parity(initial, emission, log_stay, log_switch, log_hold, log_reset):
+    """Best joint parity/charge path using the uniform redraw structure."""
+    n, n_charge = len(log_hold), initial.shape[1]
+    parent = np.empty((n, 2, n_charge), dtype=np.intp)
+    bins = np.arange(n_charge)
+    parities = np.arange(2)[:, None]
+    same_charge = np.logaddexp(log_hold, log_reset)
+    best = initial
+    for k in range(1, n):
+        stay = best + log_stay[k-1]
+        flip = best[::-1] + log_switch[k-1]
+        parity_source = np.where(stay >= flip, parities, 1-parities)
+        stage = np.maximum(stay, flip)
+        best_bin = stage.argmax(axis=1)[:, None]
+        via_any = stage[parities, best_bin] + log_reset[k]
+        via_same = stage + same_charge[k]
+        source = np.where(via_same >= via_any, bins, best_bin)
+        parent[k] = parity_source[parities, source] * n_charge + source
+        best = np.maximum(via_same, via_any) + emission(k)
+        best -= best.max()
+    state = best.argmax()
+    path = np.empty(n, dtype=np.int8)
+    for k in range(n-1, 0, -1):
+        path[k] = state // n_charge
+        state = parent[k].flat[state]
+    path[0] = state // n_charge
+    return path
+
+
+def _smooth(iq, branches, sigma, lambdas, redraw, return_charge, use_viterbi):
     # Log space preserves unlikely paths across very long quiet runs or a
     # zero-rate gap. Both transition kernels are symmetric and commute.
     switch = -.5 * np.expm1(-2 * lambdas)
@@ -125,7 +183,9 @@ def _smooth(iq, branches, sigma, lambdas, redraw, return_charge):
         odd[k-1] = np.exp(cross - np.logaddexp(cross, stay))
         backward = np.logaddexp(after + log_stay[k-1], after[::-1] + log_switch[k-1])
         backward -= backward.max()
-    return odd, charge
+    path = (_viterbi_parity(initial, emission, log_stay, log_switch, log_hold, log_reset)
+            if use_viterbi else None)
+    return odd, charge, path
 
 
 def _timestamps(counts, step, tolerance, budget, threshold):
@@ -145,11 +205,11 @@ def _timestamps(counts, step, tolerance, budget, threshold):
 
 
 def reconstruct_parity_flips_led_physics(
-    iq, sample_rate, first_pulse_time_s, *, on_time_s, off_time_s,
+    iq, sample_rate, first_pulse_time_s=None, *, on_time_s=None, off_time_s=None,
     branch_iq, noise_sigma, call_budget=None, min_expected_count=None,
     tolerance_s=None, quiescent_rate_hz=20., mean_led_flips=1.,
     burst_mu_s=.0002, burst_sigma_s=.0004, burst_tau_s=.0008,
-    charge_jump_rate_hz=1/.6, align_iq=False, return_charge=False,
+    charge_jump_rate_hz=1/.6, led_reset_probability=1., align_iq=False, return_charge=False,
 ):
     """Infer continuous-time physical flips from sampled complex I/Q.
 
@@ -162,8 +222,11 @@ def reconstruct_parity_flips_led_physics(
     when calibration and waveform use different orientations or offsets.
 
     LED counts are Poisson. Excitation is uniform during ON with nonnegative-
-    conditioned EMG delay. Each rise redraws charge; other redraws are Poisson.
-    Select exactly one operating policy: call_budget (maximum calls per record)
+    conditioned EMG delay. Each rise independently redraws charge uniformly
+    with led_reset_probability. Background Poisson redraws remain active.
+    Omit pulse timing when both led_reset_probability and mean_led_flips are zero.
+    By default, report midpoint parity transitions on the joint Viterbi path.
+    For posterior window selection, supply either call_budget (maximum calls)
     or min_expected_count (positive expected mass per selected window).
     Greedy disjoint windows can exhaust available space before spending a budget.
     Tolerance defaults to max(50 us, 2/sample_rate). Window widths are rounded
@@ -182,41 +245,45 @@ def reconstruct_parity_flips_led_physics(
     widths = widths.astype(float, copy=False)
     if not np.isfinite(widths).all() or np.any(widths <= 0):
         raise ValueError("noise_sigma must contain only positive, finite standard deviations")
-    positive = (sample_rate, on_time_s, off_time_s, burst_sigma_s, burst_tau_s)
-    nonnegative = (first_pulse_time_s, mean_led_flips, quiescent_rate_hz, burst_mu_s, charge_jump_rate_hz)
+    if (not isinstance(led_reset_probability, Real)
+            or not 0 <= led_reset_probability <= 1):
+        raise ValueError("led_reset_probability must be a scalar probability in [0, 1]")
+    positive = (sample_rate, burst_sigma_s, burst_tau_s)
+    nonnegative = (mean_led_flips, quiescent_rate_hz, burst_mu_s, charge_jump_rate_hz)
     if not all(np.isfinite(x) and x > 0 for x in positive):
-        raise ValueError("sample rate, ON/OFF durations and delay scales must be positive and finite")
+        raise ValueError("sample rate and delay scales must be positive and finite")
     if not all(np.isfinite(x) and x >= 0 for x in nonnegative):
-        raise ValueError("onset, rates, burst location and LED mean must be nonnegative and finite")
+        raise ValueError("rates, burst location and LED mean must be nonnegative and finite")
     tolerance = max(50e-6, 2/sample_rate) if tolerance_s is None else tolerance_s
     if not np.isfinite(tolerance) or tolerance <= 0:
         raise ValueError("tolerance_s must be positive and finite")
-    if (call_budget is None) == (min_expected_count is None):
-        raise ValueError("specify exactly one of call_budget or min_expected_count")
+    if call_budget is not None and min_expected_count is not None:
+        raise ValueError("supply at most one of call_budget or min_expected_count")
     if call_budget is not None and index(call_budget) < 0:
         raise ValueError("call_budget must be a nonnegative integer")
     if min_expected_count is not None and (not np.isfinite(min_expected_count) or min_expected_count <= 0):
         raise ValueError("min_expected_count must be positive and finite")
 
     times = np.arange(len(iq)) * (1/sample_rate)
-    period = on_time_s + off_time_s
-    n_rises = max(0, int(np.floor((times[-1] - first_pulse_time_s)/period)) + 1)
-    rises = first_pulse_time_s + np.arange(n_rises) * period
-    rises = rises[rises <= times[-1]]
+    rises = _pulse_schedule(times, first_pulse_time_s, on_time_s, off_time_s,
+                            mean_led_flips > 0 or led_reset_probability > 0)
     subdivisions = 8
     counts = _expected_counts(times, rises, on_time_s, quiescent_rate_hz,
                               mean_led_flips, burst_mu_s, burst_sigma_s, burst_tau_s, subdivisions)
-    redraw = np.full(len(iq), -np.expm1(-charge_jump_rate_hz/sample_rate))
-    redraw[times.searchsorted(rises)] = 1.
+    redraw = _redraw_probabilities(times, rises, charge_jump_rate_hz, led_reset_probability)
     if align_iq:
         iq = _align(iq, branches, widths)
     lambdas = counts.sum(axis=1)
-    odd, charge = _smooth(iq, branches, widths, lambdas, redraw, return_charge)
+    odd, charge, path = _smooth(iq, branches, widths, lambdas, redraw, return_charge,
+                                call_budget is None and min_expected_count is None)
     # Conditional Poisson means for even/odd counts in a gap. Inside a gap
     # the conditional event-time density stays proportional to the prior rate.
     tanh = np.tanh(lambdas)
     scale = (1-odd)*tanh + np.divide(odd, tanh, out=np.zeros_like(odd), where=tanh > 0)
     counts *= scale[:, None]
-    calls = _timestamps(counts, 1/(subdivisions*sample_rate), tolerance,
-                        call_budget, min_expected_count or 0.)
+    if path is None:
+        calls = _timestamps(counts, 1/(subdivisions*sample_rate), tolerance,
+                            call_budget, min_expected_count or 0.)
+    else:
+        calls = (np.flatnonzero(np.diff(path)) + .5) / sample_rate
     return LEDPhysicsResult(calls, counts, charge)

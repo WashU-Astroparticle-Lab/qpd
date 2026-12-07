@@ -9,7 +9,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from qpd.reconstruction import reconstruct_parity_flips_led_physics as decode
 
 
-def check_posterior(sigma):
+def check_posterior(sigma, edge_probability=1.):
     # Enumerate joint states on a short trace with an off-grid scheduled redraw
     # and unscheduled redraws. This checks both backward smoothing and gap counts.
     branches = np.array([[0+0j, 1j], [1+1j, 1+0j]])
@@ -19,11 +19,12 @@ def check_posterior(sigma):
     result = decode(iq, fs, .0013, on_time_s=.00005, off_time_s=.03,
                     branch_iq=branches, noise_sigma=sigma, mean_led_flips=0,
                     quiescent_rate_hz=rate, charge_jump_rate_hz=40,
-                    call_budget=0, return_charge=True)
+                    led_reset_probability=edge_probability, return_charge=True)
     toggle = -.5*np.expm1(-2*rate/fs)
     charge_sum = np.zeros((len(iq), 2))
     odd_sum = np.zeros(len(iq)-1)
     total = 0.
+    best_weight = -1.
     for trajectory in product(range(4), repeat=len(iq)):
         parity, charge = np.divmod(trajectory, 2)
         residual = iq - branches[parity, charge]
@@ -32,8 +33,11 @@ def check_posterior(sigma):
         weight = density.prod()/4
         changes = np.diff(parity) != 0
         weight *= np.where(changes, toggle, 1-toggle).prod()
-        reset = np.array([-np.expm1(-40/fs), 1., -np.expm1(-40/fs)])
+        reset = 1 - np.exp(-40/fs) * np.array([1., 1.-edge_probability, 1.])
         weight *= (reset/2 + (1-reset)*(np.diff(charge)==0)).prod()
+        if weight > best_weight:
+            best_weight = weight
+            best_calls = (np.flatnonzero(changes) + .5)/fs
         odd_sum += weight*changes
         charge_sum[np.arange(len(iq)), charge] += weight
         total += weight
@@ -42,7 +46,7 @@ def check_posterior(sigma):
     np.testing.assert_allclose(result.expected_counts.sum(axis=1),
                                lam*((1-odds)*np.tanh(lam)+odds/np.tanh(lam)))
     np.testing.assert_allclose(result.charge_posterior, charge_sum/total)
-    assert result.flip_times.size == 0
+    np.testing.assert_array_equal(result.flip_times, best_calls)
 
 
 def check_pulse_and_calls():
@@ -95,9 +99,45 @@ def check_alignment():
     np.testing.assert_allclose(_align(trace, branches, widths), expected, atol=1e-9)
 
 
+def check_led_resets():
+    from qpd.reconstruction.led_physics import _redraw_probabilities
+
+    times = np.arange(4) / 1000
+    # Two rises between sample 0 and 1; a third exactly on sample 2.
+    rises = np.array([.0002, .0008, .002])
+    for prob in [0., .4, 1.]:
+        redraw = _redraw_probabilities(times, rises, 40., prob)
+        expected = 1 - np.exp(-.04) * (1 - prob)**np.array([2, 1, 0])
+        np.testing.assert_allclose(redraw[1:], expected)
+
+    branches = np.array([[0j, 2+0j], [1j, 2+1j]])
+    iq = np.repeat([0j, 2+0j, 2+1j, 1j], 8)
+    kwargs = dict(sample_rate=1000, mean_led_flips=0., branch_iq=branches,
+                  noise_sigma=.15, return_charge=True)
+    schedule = dict(first_pulse_time_s=.0075, on_time_s=.001, off_time_s=.015)
+    for policy in [{}, dict(call_budget=2), dict(min_expected_count=.4)]:
+        quiet = decode(iq, led_reset_probability=0., **kwargs, **policy)
+        with_clock = decode(iq, led_reset_probability=0., **schedule, **kwargs, **policy)
+        default = decode(iq, **schedule, **kwargs, **policy)
+        certain = decode(iq, led_reset_probability=1., **schedule, **kwargs, **policy)
+        for a, b in [(quiet, with_clock), (default, certain)]:
+            for field in ('flip_times', 'charge_posterior', 'expected_counts'):
+                np.testing.assert_array_equal(getattr(a, field), getattr(b, field))
+    for bad in [-.1, 1.1, np.nan, np.inf, [.5]]:
+        with np.testing.assert_raises_regex(ValueError, 'led_reset_probability'):
+            decode(iq, led_reset_probability=bad, **kwargs)
+    for mean, prob in [(0., .5), (1., 0.)]:
+        with np.testing.assert_raises_regex(ValueError, 'first_pulse_time_s'):
+            decode(iq, 1000, branch_iq=branches, noise_sigma=.15,
+                   led_reset_probability=prob, mean_led_flips=mean)
+
+
 if __name__ == "__main__":
     check_posterior(.4)
     check_posterior(np.array([[.22, .7], [.48, .32]]))
+    for probability in (0., .35):
+        check_posterior(.4, probability)
+    check_led_resets()
     check_noise_inputs()
     check_alignment()
     check_pulse_and_calls()

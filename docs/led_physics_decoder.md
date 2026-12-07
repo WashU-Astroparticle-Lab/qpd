@@ -10,18 +10,29 @@ result = reconstruct_parity_flips_led_physics(
     I + 1j*Q, sample_rate=10_000, first_pulse_time_s=0.010,
     on_time_s=50e-6, off_time_s=30e-3,
     branch_iq=np.stack([even_iq, odd_iq]), noise_sigma=sigma_iq,
-    tolerance_s=200e-6, call_budget=len(native_flip_times),
+    led_reset_probability=1.0,
     return_charge=True,
 )
 flip_times = result.flip_times         # seconds from sample zero
 charge_mass = result.charge_posterior  # [sample, charge bin]
 ```
 
-The example matches the native call volume for a research comparison. For independent operation supply a positive `min_expected_count` instead of `call_budget`. Calibrate that threshold on independent active and zero-LED records. It is an expected number of flips in a timing window and can exceed one. No validated deployment threshold is provided.
+By default the decoder returns the midpoints of gaps where parity changes on the most likely joint charge/parity path (Viterbi). To select posterior windows instead, supply a maximum `call_budget` or a positive `min_expected_count`. The latter is an expected number of flips in a timing window and can exceed one. Calibrate a standalone threshold on independent active and zero-LED records.
 
-The hidden state comprises parity and offset charge. Each LED rise redraws charge. Additional redraws follow a Poisson process. The flip rate combines quiescent flips with a Poisson yield at each pulse, distributed in time by uniform excitation during ON and a nonnegative-conditioned exponentially modified Gaussian delay. Defaults correspond to one mean LED flip per pulse, a quiet rate of 20 Hz, and a charge redraw rate of 100 per minute. These are model assumptions. The estimator uses the supplied schedule and does not know the realized charge or event history.
+At each rising edge, the LED independently redraws the charge with probability `led_reset_probability` (default 1). On a redraw every charge bin, including the current one, is equally likely. Otherwise the edge leaves charge alone. Background Poisson jumps can occur in every gap. For a gap of duration `dt` with `m` rises, the probability of no redraw from either source is `exp(-charge_jump_rate_hz * dt) * (1 - led_reset_probability)**m`.
 
-Forward–backward inference averages over both charge and parity. `expected_counts[k]` contains eight subinterval expectations between samples k and k+1, including even-multiplicity flips invisible in the sampled parity. Timestamp selection greedily covers disjoint windows of width approximately twice the requested tolerance. Close flips can compete for a window. The optional charge posterior can have multiple modes. With `align_iq=True` the decoder estimates one rigid rotation and translation per record. Input already in the calibration frame needs no alignment.
+For a non-LED record, omit the pulse schedule and disable both LED effects:
+
+```python
+result = reconstruct_parity_flips_led_physics(
+    I + 1j*Q, sample_rate=10_000, branch_iq=np.stack([even_iq, odd_iq]),
+    noise_sigma=sigma_iq, led_reset_probability=0.0, mean_led_flips=0.0,
+)
+```
+
+The flip rate combines quiescent flips with a Poisson yield at each pulse, distributed in time by uniform excitation during ON and a nonnegative-conditioned exponentially modified Gaussian delay. Defaults correspond to one mean LED flip per pulse, a quiet rate of 20 Hz, and a charge redraw rate of 100 per minute. These are model assumptions. The estimator uses the supplied schedule and does not know the realized charge or event history.
+
+Forward–backward inference averages over both charge and parity. `expected_counts[k]` contains eight subinterval expectations between samples k and k+1, including even-multiplicity flips invisible in the sampled parity. The optional window policy greedily covers disjoint windows of width approximately twice the requested tolerance. Close flips can compete for a window. The optional charge posterior can have multiple modes. With `align_iq=True` the decoder estimates one rigid rotation and translation per record. Input already in the calibration frame needs no alignment.
 
 The likelihood assumes instantaneous parity sampling and independent Gaussian I/Q noise with equal variance in each quadrature. Sample averaging, coloured noise, drift during a record or calibration errors can change the operating point on an instrument.
 
