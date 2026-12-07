@@ -17,6 +17,8 @@ flip_times = result.flip_times         # seconds from sample zero
 charge_mass = result.charge_posterior  # [sample, charge bin]
 ```
 
+The target for future calibrations is 30 charge bins per parity. This gives `branch_iq.shape == (2, 30)` and 60 joint states. The decoder takes the bin count from the calibration, so changing the grid requires no separate decoder setting.
+
 By default the decoder returns the midpoints of gaps where parity changes on the most likely joint charge/parity path (Viterbi). To select posterior windows instead, supply a maximum `call_budget` or a positive `min_expected_count`. The latter is an expected number of flips in a timing window and can exceed one. Calibrate a standalone threshold on independent active and zero-LED records.
 
 At each rising edge, the LED independently redraws the charge with probability `led_reset_probability` (default 1). On a redraw every charge bin, including the current one, is equally likely. Otherwise the edge leaves charge alone. Background Poisson jumps can occur in every gap. For a gap of duration `dt` with `m` rises, the probability of no redraw from either source is `exp(-charge_jump_rate_hz * dt) * (1 - led_reset_probability)**m`.

@@ -66,6 +66,21 @@ def check_pulse_and_calls():
     assert quiet.flip_times.size == 0 and quiet.expected_counts.sum() == 0
 
 
+def check_charge_grid_size():
+    for n_charge in (7, 30, 65):
+        centers = np.arange(n_charge)
+        branches = np.stack([centers, centers + 2j])
+        # Exercise the last column in each parity row and a single known flip.
+        iq = np.repeat(branches[:, -1], 8)
+        for timing in (dict(led_reset_probability=0., mean_led_flips=0.),
+                       dict(first_pulse_time_s=.004, on_time_s=.001, off_time_s=.03)):
+            result = decode(iq, 1000, branch_iq=branches, noise_sigma=.05,
+                            return_charge=True, **timing)
+            np.testing.assert_array_equal(result.flip_times, [.0075])
+            assert result.charge_posterior.shape == (len(iq), n_charge)
+            np.testing.assert_allclose(result.charge_posterior[:, -1], 1.)
+
+
 def check_noise_inputs():
     branches = np.array([[0j, 2+1j], [-1j, 3-2j]])
     data = np.repeat(branches.ravel(), 12) + .1j
@@ -138,6 +153,7 @@ if __name__ == "__main__":
     for probability in (0., .35):
         check_posterior(.4, probability)
     check_led_resets()
+    check_charge_grid_size()
     check_noise_inputs()
     check_alignment()
     check_pulse_and_calls()
