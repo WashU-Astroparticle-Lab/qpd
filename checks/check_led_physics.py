@@ -19,7 +19,8 @@ def check_posterior(sigma, edge_probability=1.):
     result = decode(iq, fs, .0013, on_time_s=.00005, off_time_s=.03,
                     branch_iq=branches, noise_sigma=sigma, mean_led_flips=0,
                     quiescent_rate_hz=rate, charge_jump_rate_hz=40,
-                    led_reset_probability=edge_probability, return_charge=True)
+                    led_reset_probability=edge_probability, return_charge=True,
+                    return_charge_index=True)
     toggle = -.5*np.expm1(-2*rate/fs)
     charge_sum = np.zeros((len(iq), 2))
     odd_sum = np.zeros(len(iq)-1)
@@ -46,6 +47,7 @@ def check_posterior(sigma, edge_probability=1.):
     np.testing.assert_allclose(result.expected_counts.sum(axis=1),
                                lam*((1-odds)*np.tanh(lam)+odds/np.tanh(lam)))
     np.testing.assert_allclose(result.charge_posterior, charge_sum/total)
+    np.testing.assert_array_equal(result.charge_index, charge_sum.argmax(axis=1))
     np.testing.assert_array_equal(result.flip_times, best_calls)
 
 
@@ -56,11 +58,12 @@ def check_pulse_and_calls():
                   branch_iq=np.zeros((2, 3)), quiescent_rate_hz=0,
                   mean_led_flips=2., return_charge=True)
     trace = np.zeros((400, 2))
-    result = decode(trace, call_budget=3, tolerance_s=.0002, **kwargs)
+    result = decode(trace, call_budget=3, tolerance_s=.0002, return_charge_index=True, **kwargs)
     np.testing.assert_allclose(result.expected_counts.sum(), 2., atol=1e-11)
     assert result.expected_counts.ravel()[:162].sum() == 0
     assert len(result.flip_times) == 3 and np.all(np.diff(result.flip_times) >= .0004-1e-14)
     np.testing.assert_allclose(result.charge_posterior, 1/3)
+    np.testing.assert_array_equal(result.charge_index, np.zeros(len(trace), dtype=int))
     kwargs.update(first_pulse_time_s=1.)
     quiet = decode(trace, min_expected_count=.01, align_iq=True, **kwargs)
     assert quiet.flip_times.size == 0 and quiet.expected_counts.sum() == 0
@@ -79,6 +82,23 @@ def check_charge_grid_size():
             np.testing.assert_array_equal(result.flip_times, [.0075])
             assert result.charge_posterior.shape == (len(iq), n_charge)
             np.testing.assert_allclose(result.charge_posterior[:, -1], 1.)
+
+
+def check_charge_index_trace():
+    # Charge changes at sample 8. Only parity changes at sample 16.
+    branches = np.array([[0j, 2+0j], [1j, 2+1j]])
+    iq = np.repeat([0j, 2+0j, 2+1j], 8)
+    expected = np.repeat([0, 1, 1], 8)
+    kwargs = dict(sample_rate=1000, branch_iq=branches, noise_sigma=.05,
+                  first_pulse_time_s=.0075, on_time_s=.001, off_time_s=.03)
+    for policy in [{}, dict(call_budget=2), dict(min_expected_count=.4)]:
+        baseline = decode(iq, **kwargs, **policy)
+        indexed = decode(iq, return_charge_index=True, **kwargs, **policy)
+        assert baseline.charge_index is None and indexed.charge_posterior is None
+        assert np.issubdtype(indexed.charge_index.dtype, np.integer)
+        np.testing.assert_array_equal(indexed.charge_index, expected)
+        np.testing.assert_array_equal(indexed.flip_times, baseline.flip_times)
+        np.testing.assert_array_equal(indexed.expected_counts, baseline.expected_counts)
 
 
 def check_noise_inputs():
@@ -154,6 +174,7 @@ if __name__ == "__main__":
         check_posterior(.4, probability)
     check_led_resets()
     check_charge_grid_size()
+    check_charge_index_trace()
     check_noise_inputs()
     check_alignment()
     check_pulse_and_calls()

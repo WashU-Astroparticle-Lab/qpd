@@ -17,6 +17,8 @@ class LEDPhysicsResult:
     expected_counts: np.ndarray
     # [sample, calibration column], when requested.
     charge_posterior: Optional[np.ndarray]
+    # [sample], zero-based calibration column with the largest charge marginal.
+    charge_index: Optional[np.ndarray] = None
 
 
 def _expected_counts(times, rises, on, quiet, mean, mu, sigma, tau, subdivisions):
@@ -138,7 +140,7 @@ def _viterbi_parity(initial, emission, log_stay, log_switch, log_hold, log_reset
     return path
 
 
-def _smooth(iq, branches, sigma, lambdas, redraw, return_charge, use_viterbi):
+def _smooth(iq, branches, sigma, lambdas, redraw, return_charge, return_charge_index, use_viterbi):
     # Log space preserves unlikely paths across very long quiet runs or a
     # zero-rate gap. Both transition kernels are symmetric and commute.
     switch = -.5 * np.expm1(-2 * lambdas)
@@ -167,13 +169,18 @@ def _smooth(iq, branches, sigma, lambdas, redraw, return_charge, use_viterbi):
         forward[k] = state - state.max()
 
     charge = np.empty((len(iq), branches.shape[1])) if return_charge else None
+    charge_index = np.empty(len(iq), dtype=np.intp) if return_charge_index else None
     backward = np.zeros_like(branches.real)
     odd = np.empty_like(lambdas)
     for k in range(len(iq)-1, -1, -1):
-        if return_charge:
+        if return_charge or return_charge_index:
             log_joint = forward[k] + backward
             marginal = np.exp(log_joint - log_joint.max()).sum(axis=0)
-            charge[k] = marginal / marginal.sum()
+            marginal /= marginal.sum()
+            if return_charge:
+                charge[k] = marginal
+            if return_charge_index:
+                charge_index[k] = marginal.argmax()
         if k == 0:
             break
         after = mix_charge(backward + emission(k), k)
@@ -185,7 +192,7 @@ def _smooth(iq, branches, sigma, lambdas, redraw, return_charge, use_viterbi):
         backward -= backward.max()
     path = (_viterbi_parity(initial, emission, log_stay, log_switch, log_hold, log_reset)
             if use_viterbi else None)
-    return odd, charge, path
+    return odd, charge, charge_index, path
 
 
 def _timestamps(counts, step, tolerance, budget, threshold):
@@ -210,6 +217,7 @@ def reconstruct_parity_flips_led_physics(
     tolerance_s=None, quiescent_rate_hz=20., mean_led_flips=1.,
     burst_mu_s=.0002, burst_sigma_s=.0004, burst_tau_s=.0008,
     charge_jump_rate_hz=1/.6, led_reset_probability=1., align_iq=False, return_charge=False,
+    return_charge_index=False,
 ):
     """Infer continuous-time physical flips from sampled complex I/Q.
 
@@ -232,6 +240,9 @@ def reconstruct_parity_flips_led_physics(
     Tolerance defaults to max(50 us, 2/sample_rate). Window widths are rounded
     to the nearest eighth of a sample, with at least one subinterval.
     charge_posterior columns correspond to the supplied calibration columns.
+    Set return_charge_index=True for the most probable zero-based charge column
+    at each I/Q sample, marginalized over parity. Exact ties use the first column
+    among the tied maxima. This option is independent of return_charge.
     """
     iq = as_complex_trace(iq)
     branches = np.asarray(branch_iq, dtype=complex)
@@ -274,8 +285,10 @@ def reconstruct_parity_flips_led_physics(
     if align_iq:
         iq = _align(iq, branches, widths)
     lambdas = counts.sum(axis=1)
-    odd, charge, path = _smooth(iq, branches, widths, lambdas, redraw, return_charge,
-                                call_budget is None and min_expected_count is None)
+    odd, charge, charge_index, path = _smooth(
+        iq, branches, widths, lambdas, redraw, return_charge, return_charge_index,
+        use_viterbi=call_budget is None and min_expected_count is None,
+    )
     # Conditional Poisson means for even/odd counts in a gap. Inside a gap
     # the conditional event-time density stays proportional to the prior rate.
     tanh = np.tanh(lambdas)
@@ -286,4 +299,4 @@ def reconstruct_parity_flips_led_physics(
                             call_budget, min_expected_count or 0.)
     else:
         calls = (np.flatnonzero(np.diff(path)) + .5) / sample_rate
-    return LEDPhysicsResult(calls, counts, charge)
+    return LEDPhysicsResult(calls, counts, charge, charge_index)
