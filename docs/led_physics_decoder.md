@@ -11,11 +11,14 @@ result = reconstruct_parity_flips_led_physics(
     on_time_s=50e-6, off_time_s=30e-3,
     branch_iq=np.stack([even_iq, odd_iq]), noise_sigma=sigma_iq,
     led_reset_probability=1.0,
-    return_charge=True,
+    return_charge=True, return_charge_index=True,
 )
 flip_times = result.flip_times         # seconds from sample zero
 charge_mass = result.charge_posterior  # [sample, charge bin]
+charge_index = result.charge_index     # [sample], aligned with I and Q
 ```
+
+At sample `k`, `charge_index[k]` is the zero-based column of `branch_iq` with the largest smoothed charge probability after summing over even and odd parity. An exact tie selects the lowest tied index. This estimate is available with every flip-timing policy. Request `return_charge_index=True` alone to keep just the index trace, or also request `return_charge=True` to inspect competing bins. Both outputs are opt-in.
 
 The target for future calibrations is 30 charge bins per parity. This gives `branch_iq.shape == (2, 30)` and 60 joint states. The decoder takes the bin count from the calibration, so changing the grid requires no separate decoder setting.
 
